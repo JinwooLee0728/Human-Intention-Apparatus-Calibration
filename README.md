@@ -1,8 +1,9 @@
 # calib_assets — load cell + encoder calibration rig
 
 Two Arduino Nanos read six load cells and two absolute encoders. ROS2
-records synchronised samples plus a ground truth wrench to YAML, and an
-offline script fits the mapping from board A's four cells to that wrench.
+records synchronised samples plus a ground truth wrench to YAML, an
+offline script fits the mapping from board A's four cells to that wrench,
+and a validation node checks that mapping against live ground truth.
 
 | Board | Sensors | Sketch | Namespace |
 |---|---|---|---|
@@ -11,6 +12,14 @@ offline script fits the mapping from board A's four cells to that wrench.
 
 Board B carries the calibration module: its two cells and two encoders
 produce the ground truth wrench that board A is fitted against.
+
+**The three stages:**
+
+```
+  1. COLLECT     sensors.launch.py    ->  calib_data_<timestamp>.yaml
+  2. FIT         fit_calibration.py   ->  calibration.yaml + calibration_fit.png
+  3. VALIDATE    validate.launch.py   ->  live comparison plot
+```
 
 ---
 
@@ -22,9 +31,8 @@ produce the ground truth wrench that board A is fitted against.
 sudo apt install xterm python3-matplotlib python3-tk python3-numpy
 ```
 
-`python3-tk` is needed by the visualizer's TkAgg backend; without it the
-window fails at import. `xterm` hosts the keyboard node — see below if you
-would rather not install it.
+`python3-tk` is needed by the TkAgg backend; without it the plot windows
+fail at import. `xterm` hosts the keyboard node.
 
 ### Serial port permission
 
@@ -32,20 +40,32 @@ would rather not install it.
 groups | grep dialout || sudo usermod -aG dialout $USER
 ```
 
-If that adds you, **log out and back in**. A new terminal is not enough;
+If that adds you, **log out and back in**. A new terminal is not enough —
 group membership is only picked up at login.
 
 ### brltty
 
 Ubuntu's braille driver claims CH340 chips, because they share a USB ID
-with certain braille displays. The port appears for a moment and then
-vanishes.
+with certain braille displays. The port appears for a moment and vanishes.
 
 ```bash
 dpkg -l | grep brltty && sudo apt remove brltty
 ```
 
 Unplug and replug both boards afterwards.
+
+### Script permissions
+
+`install(PROGRAMS ...)` preserves the executable bit but cannot add one.
+If a script is not executable, launch fails with *"executable not found on
+the libexec directory"* even though the file is plainly there.
+
+```bash
+chmod +x load_cell_bridge/scripts/*.py
+```
+
+Worth re-running after pasting files in from an editor, which usually
+drops the bit.
 
 ### Flash the boards
 
@@ -54,7 +74,7 @@ export PATH=$PATH:$HOME/Desktop/calib_assets/bin      # arduino-cli lives here
 arduino-cli core install arduino:avr
 arduino-cli lib install "HX711 Arduino Library"
 
-ls /dev/ttyUSB*                                        # find the ports
+ls /dev/ttyUSB*
 
 arduino-cli compile --fqbn arduino:avr:nano:cpu=atmega328old loadcells_arduino
 arduino-cli upload -p /dev/ttyUSB0 --fqbn arduino:avr:nano:cpu=atmega328old loadcells_arduino
@@ -66,9 +86,9 @@ arduino-cli upload -p /dev/ttyUSB1 --fqbn arduino:avr:nano:cpu=atmega328old enco
 Drop `:cpu=atmega328old` if upload fails with `stk500_recv(): programmer
 is not responding`.
 
-Both sketches announce themselves with an `#ID` line after reset, which is
-what lets the launch file work out which board is on which port. **Flash
-both before relying on auto-detection.**
+Both sketches announce themselves with `#ID` after reset and answer `i` on
+request, which is what lets the launch file work out which board is on
+which port. **Flash both before relying on auto-detection.**
 
 ---
 
@@ -81,41 +101,44 @@ colcon build --symlink-install
 source install/setup.bash
 ```
 
-`--symlink-install` symlinks the Python scripts and launch files instead of
-copying them, so edits to those take effect on the next launch without a
-rebuild. C++ changes still need `colcon build`.
+`--symlink-install` symlinks the Python scripts and launch files rather
+than copying them, so edits to those take effect on the next launch. C++
+changes still need `colcon build`.
 
 Source `install/setup.bash` in every new terminal.
 
----
-
-## 3. Acquire data
+**If a build finishes suspiciously fast** (under a second) after adding a
+file, the cache is stale:
 
 ```bash
-mkdir -p ~/calib_data
-ros2 launch load_cell_bridge sensors.launch.py \
-  output_dir:=~/calib_data visualize:=true
+rm -rf build install log && colcon build --symlink-install
 ```
 
-No port arguments needed — the launch probes every serial port and maps
-the boards by their `#ID` line.
+---
+
+## 3. Collect data
+
+```bash
+ros2 launch load_cell_bridge sensors.launch.py
+```
+
+Defaults in this workspace: data to `~/Desktop/calib_assets/calib_data`,
+prefix `calib_data`, visualizer on, ports auto-detected.
 
 ### Check the startup output before touching anything
 
 ```
-[launch] board A detected on /dev/ttyUSB1
-[launch] board B detected on /dev/ttyUSB0
+[launch] board A detected on /dev/ttyUSB0
+[launch] board B detected on /dev/ttyUSB1
 [board_a.sensor_node]: board A confirmed: 4 cell(s), 0 encoder(s)
 [board_a.sensor_node]: raw line 1: "DATA,7435,..." -> cell1=... cell2=...
 [recorder.recorder_node]: subscribing to /board_a/sample
 [recorder.recorder_node]: ground truth from board_b: r = 0.108000 m
 ```
 
-Trouble signs:
-
 | What you see | What it means |
 |---|---|
-| `board A not found, falling back to ...` | that sketch lacks `#ID` — re-flash |
+| `board A not found, falling back to ...` | that board runs an older sketch — re-flash |
 | `PORT MISMATCH` | boards crossed; relaunch, or set ports by hand |
 | an angle appearing in a `cell` slot | ports crossed |
 | `never sent an identity line` | old sketch on that board |
@@ -144,49 +167,47 @@ leaves the rows either side referenced to different zeros, with nothing in
 the file marking the change. Have the rig unloaded when you press `t`.
 
 Each Enter-to-Enter cycle writes its own file:
-
-```
-~/calib_data/calib_20260803_102151.yaml
-```
+`calib_data_20260803_102151.yaml`.
 
 ### Watch the visualizer
 
 Bottom panel: orange arrows are board A's cells, blue are board B's at the
 encoder angles, red is the ground truth wrench. **The blue arrows should
-visibly sum to the red one** — if they do not, a sign or an encoder zero is
-wrong, and it is far cheaper to catch that now than after a session.
+visibly sum to the red one.** If they do not, a sign or an encoder zero is
+wrong — far cheaper to catch now than after a session.
 
 Top panel: recorded samples appear as green dots in (Fx, Fy, tau) space.
-Aim to fill the volume rather than repeat one direction.
+Fill the volume rather than repeating one direction.
 
-### Collecting good calibration data
+### Collecting good data
 
 The fit is limited by motion, not by the sensors. Board A and board B are
 sampled a few tens of milliseconds apart, which matters only while things
 are moving.
 
-- **Set a load, let it settle, hold for a few seconds, then move on.**
-  Static points are worth several times their number in swept ones.
+- **Set a load, let it settle, hold a few seconds, then move on.** Static
+  points are worth several times their number in swept ones.
 - Cover all three axes. Pure `tau` needs equal and opposite forces, so
   confirm the module can push as well as pull.
-- Include some high-magnitude points; they carry the leverage.
+- Include high-magnitude points; they carry the leverage.
 - Several shorter sessions are fine — the fitting script takes many files.
 
-### Useful launch arguments
+### Launch arguments
 
 | Argument | Default | Purpose |
 |---|---|---|
-| `output_dir` | `.` | where YAML files are written |
-| `file_prefix` | `calib` | filename stem |
-| `visualize` | `false` | open the live visualizer |
+| `output_dir` | `~/Desktop/calib_assets/calib_data` | where YAML files go |
+| `file_prefix` | `calib_data` | filename stem |
+| `visualize` | `true` | apparatus visualizer |
+| `validate` | `false` | calibration validation plot |
+| `calibration_file` | `""` | which calibration to validate; empty picks the newest in `output_dir` |
 | `record_rate_hz` | `10.0` | rows per second while recording |
 | `moment_arm_m` | `0.108` | ground truth moment arm `r` |
 | `force_scale_n_per_kg` | `9.80665` | set `1.0` to keep the wrench in kgf |
 | `use_xterm` | `true` | `false` if you have no xterm |
-| `session_note` | `""` | free text stored in the YAML header |
+| `auto_detect` | `true` | probe ports and map boards by `#ID` |
 
-No xterm? Run the keyboard node yourself in a second terminal — it needs a
-real TTY to read keys:
+No xterm? The keyboard node needs a real TTY:
 
 ```bash
 ros2 launch load_cell_bridge sensors.launch.py use_xterm:=false
@@ -199,8 +220,8 @@ ros2 run load_cell_bridge keyboard_node
 ## 4. Fit the data
 
 ```bash
-cd ~/calib_data
-ros2 run load_cell_bridge fit_calibration.py calib_*.yaml
+cd ~/Desktop/calib_assets/calib_data
+ros2 run load_cell_bridge fit_calibration.py calib_data_*.yaml
 ```
 
 Outputs land in the current directory, so `cd` to the data first. Multiple
@@ -212,21 +233,23 @@ Produces:
 - **`calibration.yaml`** — the fitted matrix, offsets and fit quality
 - **`calibration_fit.png`** — three panels of time vs Fx, Fy, tau, with
   ground truth as green dots and the model's prediction as a red curve.
-  The fitted matrix and R² are printed in the figure footer, so a plot can
-  never be separated from the numbers that produced it.
+  The matrix and R² are printed in the figure footer, so a plot can never
+  be separated from the numbers that produced it.
+
+It saves a PNG rather than opening a window (Agg backend), so it works
+over SSH. Open it with `xdg-open calibration_fit.png`.
 
 Rename the outputs to keep sessions apart:
 
 ```bash
-ros2 run load_cell_bridge fit_calibration.py calib_*.yaml \
+ros2 run load_cell_bridge fit_calibration.py calib_data_*.yaml \
   -o cal_$(date +%Y%m%d).yaml -p fit_$(date +%Y%m%d).png
 ```
 
-`--no-plot` skips the image. The script is plain numpy/PyYAML/matplotlib
-and needs no ROS2, so this works too:
+`--no-plot` skips the image. The script needs no ROS2, so this works too:
 
 ```bash
-python3 ~/Desktop/calib_assets/load_cell_bridge/scripts/fit_calibration.py calib_*.yaml
+python3 ../load_cell_bridge/scripts/fit_calibration.py calib_data_*.yaml
 ```
 
 ### Reading the output
@@ -238,23 +261,96 @@ python3 ~/Desktop/calib_assets/load_cell_bridge/scripts/fit_calibration.py calib
   tau      0.9547     0.9894      4.62%   0.9115
 ```
 
-`CV RMS` is cross-validated over eight contiguous blocks. Contiguous
+`CV RMS` is cross-validated over eight **contiguous** blocks. Contiguous
 matters: at 10 Hz consecutive samples are near-duplicates, so a random
-split would leak neighbours across the fold boundary and report an error
-far below the truth.
+split leaks neighbours across the fold boundary and reports an error far
+below the truth.
 
-Three checks the script prints, and what to do about them:
+Three checks the script prints, and what to do about each:
 
 - **`QUADRATIC`** — if the quadratic cross-validates worse, linear is
   right and the extra terms only fit noise. That is the expected result:
   a rigid bar with linear-elastic gauges obeys superposition.
 - **`STATIC vs DYNAMIC`** — if the error falls on the slower subsets, the
-  limit is motion during sampling, not the model. Collect more static
-  points.
+  limit is motion during sampling, not the model. Collect static points.
 - **`wrench conditioning`** — a ratio above about 20 means one direction
   is barely represented and its gains are unreliable. Add loadings there.
 
-### Using the result
+---
+
+## 5. Validate the fit
+
+```bash
+ros2 launch load_cell_bridge validate.launch.py
+```
+
+Brings up everything the collection launch does, plus the validation plot:
+the xterm, the apparatus visualizer, and a three-panel rolling comparison.
+
+It loads the newest `calibration*.yaml` from `output_dir`. To pin one:
+
+```bash
+ros2 launch load_cell_bridge validate.launch.py \
+  calibration_file:=~/Desktop/calib_assets/calib_data/cal_20260803.yaml
+```
+
+Or run the validator alone against an already-running session:
+
+```bash
+ros2 run load_cell_bridge validate_calibration.py \
+  --ros-args -p search_dir:=~/Desktop/calib_assets/calib_data
+```
+
+### Using it
+
+Keys act with the **plot window focused**:
+
+| Key | Effect |
+|---|---|
+| Enter | start / stop comparing |
+| `t` | tare all six load cells |
+| `z` | zero both encoders |
+| `c` | clear the error statistics |
+| `q` | quit |
+
+Two independent Enter keys, which is deliberate:
+
+| Window | Enter does |
+|---|---|
+| xterm | start / stop **recording** to YAML |
+| validation plot | start / stop **comparing** |
+
+So a validation run can itself be recorded, and the resulting file feeds
+straight back into `fit_calibration.py` as more training data.
+
+Green dots are board B's ground truth, the red line is board A's
+prediction through `M`. The window shows the last 5 seconds. The recorder
+must be running: its `/recorder/ground_truth_wrench` is the reference.
+Using the recorder's own output rather than recomputing the wrench in the
+validator guarantees the comparison uses exactly the definition the
+calibration was fitted against.
+
+### Reading the comparison
+
+The red line should sit on the green dots.
+
+| What you see | Likely cause |
+|---|---|
+| constant offset between red and green | `w0` is stale — the rig was not tared before the training data was recorded |
+| red under- or over-shooting the peaks | a gain is off; re-fit with more data at that magnitude |
+| scatter that grows when things move fast | timing skew between the boards, not a calibration fault |
+| good on some directions, poor on others | the training set did not excite that direction |
+
+The footer shows running RMS and worst-case error per axis. Compare those
+against `cv_rms` in the calibration file: **materially worse live than in
+cross-validation means the calibration does not generalise**, usually
+because the validation loading differs from anything in the training set.
+
+The y-axis auto-scales to the visible window, so a quiet stretch will zoom
+in and make small errors look dramatic. Trust the RMS in the footer rather
+than the apparent gap.
+
+### Using the calibration elsewhere
 
 ```yaml
 calibration:
@@ -267,21 +363,21 @@ calibration:
 ```
 
 Apply as `w = M @ a + w0`, with `a` the four board A cells in kg and `w`
-in N, N, N·m. In C++, `M_row_major` maps straight onto Eigen:
+in N, N, N*m. In C++:
 
 ```cpp
 Eigen::Map<const Eigen::Matrix<double, 3, 4, Eigen::RowMajor>> M(flat.data());
 ```
 
-`fit_quality` carries R², train and CV error, so a node loading the file
-can tell how much to trust it. `consistency_vector` is a bonus: four
+`fit_quality` carries R² and both error figures, so a node loading the
+file can tell how much to trust it. `consistency_vector` is a bonus: four
 sensors span a three dimensional wrench, so one direction carries no
-information. Compute `c · a` live — a drift from its usual value means a
+information. Compute `c . a` live — a drift from its usual value means a
 cell has shifted or a mount has loosened.
 
 ---
 
-## 5. Data format
+## 6. Data format
 
 ```yaml
 session:
@@ -328,23 +424,23 @@ Notes for anyone writing their own reader:
 
 ---
 
-## 6. Topics and services
+## 7. Topics and services
 
 ```
-/board_a/sample            load_cell_bridge/SensorSample   stamped, continuous
-/board_b/sample            load_cell_bridge/SensorSample
-/board_a/load_cells        std_msgs/Float32MultiArray
-/board_b/encoders          std_msgs/Float32MultiArray
-/recorder/merged           load_cell_bridge/SensorSample   while recording
-/recorder/ground_truth_wrench   geometry_msgs/WrenchStamped   always
+/board_a/sample                 load_cell_bridge/SensorSample   stamped, continuous
+/board_b/sample                 load_cell_bridge/SensorSample
+/board_a/load_cells             std_msgs/Float32MultiArray
+/board_b/encoders               std_msgs/Float32MultiArray
+/recorder/merged                load_cell_bridge/SensorSample   while recording
+/recorder/ground_truth_wrench   geometry_msgs/WrenchStamped     always
 
-/board_a/tare              std_srvs/Trigger
-/board_b/tare              std_srvs/Trigger
-/board_b/zero_encoders     std_srvs/Trigger
-/recorder/start            std_srvs/Trigger
-/recorder/stop             std_srvs/Trigger
-/recorder/toggle           std_srvs/Trigger
-/recorder/label            std_msgs/String
+/board_a/tare                   std_srvs/Trigger
+/board_b/tare                   std_srvs/Trigger
+/board_b/zero_encoders          std_srvs/Trigger
+/recorder/start                 std_srvs/Trigger
+/recorder/stop                  std_srvs/Trigger
+/recorder/toggle                std_srvs/Trigger
+/recorder/label                 std_msgs/String
 ```
 
 Everything the keyboard does is scriptable:
@@ -358,18 +454,18 @@ ros2 topic echo /recorder/ground_truth_wrench
 
 ---
 
-## 7. Operational notes
+## 8. Operational notes
 
 **Opening a port resets the board.** DTR toggles on open, so each node
-waits `startup_delay_ms` (2500) before trusting what it reads. Auto-detect
-probes the ports first, which resets them once more — expect a few seconds
-before data appears.
+waits `startup_delay_ms` (2500) before trusting what it reads.
+Auto-detection probes the ports first, resetting them once more — expect a
+few seconds before data appears.
 
-**Both boards auto-tare 3 s after reset.** Have the rig unloaded at launch,
-or press `t` afterwards.
+**Both boards auto-tare 3 s after reset.** Have the rig unloaded at
+launch, or press `t` afterwards.
 
 **Port numbers drift** across replugs and suspends. Auto-detection handles
-it, but for a permanent fix the two CH340 chips have different firmware
+it, but for a permanent fix the two CH340 chips carry different firmware
 revisions, which is a stable discriminator:
 
 ```bash
@@ -386,16 +482,21 @@ SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", ATTRS{bcdDe
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
 
+**`validate.launch.py` shadows the defaults in `sensors.launch.py`.** It
+declares its own copies in order to pass them through, so if you change
+`output_dir` or `file_prefix` in one, change it in the other — otherwise
+the two launches write to different places without saying so.
+
 **Load cell calibration factors live in the sketches.** For a Curiotec
 CSBA-50L the theoretical figure at HX711 gain 128 is
-`2147483 × 3.0 mV/V ÷ 50 kg = 128849` counts per kg. Calibrate each
-channel against a known mass, paste the factor in, and re-flash. A measured
-value within a few percent of that confirms the wiring; wildly off usually
-means the cell wiring is wrong — the CSBA map is
-`RED=EX+, WHITE=EX−, GREEN=SIG+, BLUE=SIG−`, with **white as excitation
+`2147483 x 3.0 mV/V / 50 kg = 128849` counts per kg. Calibrate each
+channel against a known mass, paste the factor in, re-flash. A measured
+value within a few percent confirms the wiring; wildly off usually means
+the cell wiring is wrong — the CSBA map is
+`RED=EX+, WHITE=EX-, GREEN=SIG+, BLUE=SIG-`, with **white as excitation
 minus, not signal**.
 
-**Encoder timing is load-bearing.** In `encoder_arduino`, the 9 µs half
+**Encoder timing is load-bearing.** In `encoder_arduino`, the 9 us half
 period, the two-frame `0xFFFF` then `0x0000` sequence with CS released
 between, and the mode-1 edge timing are what make the SE360A respond.
 Hardware SPI cannot clock that slowly on a 16 MHz AVR. Do not "tidy" it.
@@ -404,9 +505,9 @@ Hardware SPI cannot clock that slowly on a 16 MHz AVR. Do not "tidy" it.
 `i` for the identity line:
 
 ```bash
-stty -F /dev/ttyUSB0 115200 raw -echo -hupcl
-cat /dev/ttyUSB0 &
-echo -n 'd' > /dev/ttyUSB0
+stty -F /dev/ttyUSB1 115200 raw -echo -hupcl
+cat /dev/ttyUSB1 &
+echo -n 'd' > /dev/ttyUSB1
 ```
 
 `0x0000` while rotating means nothing is arriving over SPI; a changing

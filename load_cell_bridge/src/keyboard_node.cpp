@@ -67,11 +67,14 @@ public:
     recorder_ns_ = declare_parameter<std::string>("recorder_ns", "recorder");
 
     for (const auto & ns : boards_) {
-      tare_[ns] = create_client<std_srvs::srv::Trigger>(ns + "/tare");
-      zero_[ns] = create_client<std_srvs::srv::Trigger>(ns + "/zero_encoders");
+      // Absolute, so these keep working if this node is ever given a
+      // namespace of its own - the same trap that made the recorder
+      // silently record nothing.
+      tare_[ns] = create_client<std_srvs::srv::Trigger>("/" + ns + "/tare");
+      zero_[ns] = create_client<std_srvs::srv::Trigger>("/" + ns + "/zero_encoders");
     }
-    toggle_client_ = create_client<std_srvs::srv::Trigger>(recorder_ns_ + "/toggle");
-    label_pub_ = create_publisher<std_msgs::msg::String>(recorder_ns_ + "/label", 10);
+    toggle_client_ = create_client<std_srvs::srv::Trigger>("/" + recorder_ns_ + "/toggle");
+    label_pub_ = create_publisher<std_msgs::msg::String>("/" + recorder_ns_ + "/label", 10);
 
     timer_ = create_wall_timer(20ms, std::bind(&KeyboardNode::pollKey, this));
     banner();

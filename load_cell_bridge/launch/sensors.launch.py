@@ -206,10 +206,22 @@ def launch_setup(context, *args, **kwargs):
         name="visualizer_node", output="screen",
         condition=IfCondition(LaunchConfiguration("visualize")))
 
+    # Separate window, separate keys. Enter in the xterm toggles
+    # RECORDING; Enter in the validation window toggles COMPARING. They
+    # are independent on purpose, so a validation run can be recorded.
+    validator = Node(
+        package="load_cell_bridge", executable="validate_calibration.py",
+        name="validate_calibration", output="screen",
+        parameters=[{
+            "calibration_file": LaunchConfiguration("calibration_file"),
+            "search_dir": LaunchConfiguration("output_dir"),
+        }],
+        condition=IfCondition(LaunchConfiguration("validate")))
+
     return [
         board("board_a", port_a, 4, 0),
         board("board_b", port_b, 2, 2),
-        recorder, kb_xterm, kb_plain, visualizer,
+        recorder, kb_xterm, kb_plain, visualizer, validator,
     ]
 
 
@@ -233,5 +245,10 @@ def generate_launch_description():
         DeclareLaunchArgument("publish_continuous", default_value="true"),
         DeclareLaunchArgument("use_xterm", default_value="true"),
         DeclareLaunchArgument("visualize", default_value="true"),
+        DeclareLaunchArgument("validate", default_value="false",
+                              description="Also open the calibration validation plot"),
+        DeclareLaunchArgument("calibration_file", default_value="",
+                              description="Calibration to validate against; "
+                                          "empty picks the newest in output_dir"),
     ]
     return LaunchDescription(args + [OpaqueFunction(function=launch_setup)])

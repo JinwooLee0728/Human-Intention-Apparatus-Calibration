@@ -119,6 +119,26 @@ public:
 
     timer_ = create_wall_timer(2ms, std::bind(&SensorNode::pollSerial, this));
 
+    // The tcflush above throws away the boot banner, including the #ID
+    // line the board printed a second ago - so the identity must be
+    // ASKED for, not waited for. Without this, checkIdentity() never
+    // runs and crossed boards are reported nowhere.
+    id_timer_ = create_wall_timer(
+      1s,
+      [this]() {
+        if (!board_name_.empty()) { id_timer_->cancel(); return; }
+        if (++id_attempts_ > 10) {
+          RCLCPP_WARN(get_logger(),
+            "%s never sent an identity line. It is running an older sketch, "
+            "so a crossed pair of boards cannot be detected - re-flash it.",
+            port_.c_str());
+          id_timer_->cancel();
+          return;
+        }
+        sendCommand('i');
+        sendCommand('\n');       // board A's parser is line-based
+      });
+
 
     RCLCPP_INFO(get_logger(), "%s @ %d  -  %d cell(s), %d encoder(s)",
                 port_.c_str(), baud_, num_cells_, num_encoders_);
@@ -461,6 +481,7 @@ private:
   bool have_data_{false};
   std::string board_name_;
   bool identity_ok_{false};
+  int id_attempts_{0};
 
   rclcpp::Publisher<SensorSample>::SharedPtr sample_pub_;
   rclcpp::Publisher<SensorSample>::SharedPtr snapshot_pub_;
@@ -470,6 +491,7 @@ private:
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr zero_srv_;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr capture_srv_;
   rclcpp::TimerBase::SharedPtr timer_;
+  rclcpp::TimerBase::SharedPtr id_timer_;
 };
 
 int main(int argc, char ** argv)

@@ -44,6 +44,7 @@ install(TARGETS
 install(PROGRAMS
   scripts/visualizer_node.py
   scripts/fit_calibration.py
+  scripts/validate_calibration.py
   DESTINATION lib/${PROJECT_NAME})
 
 install(DIRECTORY launch
