@@ -1,0 +1,23 @@
+session:
+  created: "2026-08-03T12:46:13+0900"
+  ros_time_start: 1785728773.805094957
+  rate_hz: 10.000
+  boards:
+    - board_a
+    - board_b
+  ground_truth:
+    source_board: board_b
+    moment_arm_m: 0.108000
+    force_scale_n_per_kg: 9.806650
+    force_unit: N
+    torque_unit: N*m
+    channels: {F1: load_cell_1, F2: load_cell_2, theta1: encoder_1, theta2: encoder_2}
+    formula:
+      sign_convention: compression positive
+      fx: "F1*cos(theta1) + F2*cos(theta2)"
+      fy: "-F1*sin(theta1) - F2*sin(theta2)"
+      tau: "-r*F1*cos(theta1) + r*F2*cos(theta2)"
+  columns:
+    load_cells_kg: flattened across boards, in the order above
+    encoders_deg: flattened across boards, in the order above
+samples:
